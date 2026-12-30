@@ -1,0 +1,14 @@
+{
+  "display_name": "LocalRP · 日常与私密模式",
+  "loading_order": 99,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "AraiShia",
+  "version": "1.0.0",
+  "hooks": {
+    "activate": "init"
+  },
+  "homePage": "https://github.com/AraiShia/SillyTavern-LocalRP"
+}

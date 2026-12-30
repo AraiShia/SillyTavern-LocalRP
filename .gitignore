@@ -1,0 +1,17 @@
+# Only reviewed release sources belong in this repo.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/manifest.json
+!/index.js
+!/style.css
+!/run.py
+!/localrp/
+!/localrp/*.py
+!/localrp/*.mjs
+!/tests/
+!/tests/*.py
+!/docs/
+!/docs/day.png
+!/docs/private.png
