@@ -15,3 +15,8 @@
 !/docs/
 !/docs/day.png
 !/docs/private.png
+!/docs/launcher.md
+!/docs/native*.png
+!/localrp/launcher.js
+!/memory.js
+!/tests/*.mjs

@@ -1,374 +1,631 @@
-const ctx = () => SillyTavern.getContext();
-let mode,
-    epoch,
-    live,
-    busy = false,
-    lastActivity = Date.now(),
-    syncTimer,
-    revision = 0,
-    swapping = false;
-const $ = (id) => document.getElementById('lr-' + id);
+import { localBase, localRequest, turns, collect, visibleNotes, recall, injectDaily } from './memory.js';
 
-function snapshot(history = false) {
-    const c = ctx(),
-        ch = c.characters[c.characterId];
-    if (!ch || !c.chatId || c.groupId) return {};
-    const s = {
-        actor: ch.avatar,
-        thread: String(c.chatId),
-        name: c.name2,
-        epoch,
-        mode,
-        target: live?.target,
-    };
-    if (history) {
-        s.card = [ch.description, ch.personality, ch.scenario]
-            .filter(Boolean)
-            .join('\n')
-            .replaceAll('{{char}}', c.name2)
-            .replaceAll('{{user}}', c.name1);
-        s.history = c.chat
-            .filter((x) => !x.is_system && x.mes && x.mes !== '...')
-            .map((x) => ({ text: x.mes, role: x.is_user ? 'user' : 'assistant' }));
-    }
-    return s;
+const ctx = () => window.SillyTavern.getContext();
+const $ = (id) => document.getElementById('lr-' + id);
+const privateMode = () => $('shell').dataset.mode === 'private';
+const uid = () => crypto.randomUUID();
+let dbPromise;
+function database() {
+    if (!dbPromise)
+        dbPromise = new Promise((resolve, reject) => {
+            const req = indexedDB.open('LocalRP.web', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('records');
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(new Error('浏览器存储不可用，请允许本站使用 IndexedDB。'));
+        });
+    return dbPromise;
 }
-async function api(action, d = {}, session = snapshot()) {
-    const r = await fetch('/localrp/' + action, {
-        method: 'POST',
-        headers: ctx().getRequestHeaders(),
-        body: JSON.stringify({ ...d, session }),
+// Read and update a record in one transaction, including when two tabs share it.
+async function record(key, change) {
+    const db = await database();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('records', change ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('records');
+        const request = store.get(key);
+        let data, error;
+        request.onsuccess = () => {
+            data = request.result || {};
+            if (change)
+                try {
+                    change(data);
+                    store.put(data, key);
+                } catch (e) {
+                    error = e;
+                    tx.abort();
+                }
+        };
+        tx.oncomplete = () => resolve(data);
+        tx.onabort = () => reject(error || new Error('本地存储操作失败，请检查浏览器空间。'));
     });
-    if (r.status === 423) {
-        location.reload();
-        throw Error('当前模式已锁定');
+}
+
+function account() {
+    const a = ctx().accountStorage;
+    let id = a.getItem('localrp.web.id');
+    if (!id) {
+        id = uid();
+        a.setItem('localrp.web.id', id);
     }
-    const obj = await r.json();
-    if (!r.ok) throw Error(obj.message || '本地服务暂不可用');
-    return obj;
+    return id;
 }
-function notice(text) {
-    $('notice').textContent = text;
+function current() {
+    const c = ctx();
+    const actor = c.characters?.[c.characterId]?.avatar;
+    if (c.groupId != null || !actor || !c.chatId) return null;
+    return {
+        id: account(),
+        actor,
+        thread: c.chatId,
+        name: c.name2,
+        mode: privateMode() ? 'private' : 'day',
+        epoch,
+    };
 }
-function nowTyping() {
+const branch = (s, mode = s.mode) => [s.id, mode, s.actor, s.thread];
+const permanent = (s, mode = s.mode) => [s.id, mode, s.actor];
+const settings = (id) => [id, 'settings'];
+function valid(s) {
+    const t = current();
     return (
-        ctx().isGenerating() ||
-        document.getElementById('send_textarea')?.value?.trim() ||
-        document.querySelector('#chat .edit_textarea') ||
-        document.visibilityState !== 'visible' ||
-        swapping
+        t &&
+        s &&
+        s.epoch === t.epoch &&
+        s.mode === t.mode &&
+        s.thread === t.thread &&
+        s.actor === t.actor &&
+        s.id === t.id
     );
 }
-function task(fn) {
-    return async () => {
+function active() {
+    const s = current();
+    if (!s) throw Error('请先打开一个单人角色聊天。');
+    return s;
+}
+async function memories(s, history, recent) {
+    const [long, scene] = await Promise.all([record(permanent(s)), record(branch(s))]);
+    const own = collect([...(scene.notes || []), ...(long.notes || [])], history, recent);
+    if (s.mode === 'day') return own;
+    const day = await record(permanent(s, 'day'));
+    return visibleNotes(own, 'private', collect(day.notes || [], turns(ctx().chat)));
+}
+let epoch = 0,
+    renderId = 0,
+    pending,
+    lastActivity = Date.now(),
+    tab = 'memory';
+const notice = (text) => {
+    $('notice').textContent = text;
+};
+function safe(fn) {
+    return async (...args) => {
+        const before = epoch;
         try {
-            await fn();
+            await fn(...args);
         } catch (e) {
-            notice(e.message);
-            console.warn('[LocalRP]', e.message);
+            if (before === epoch && e.name !== 'AbortError') notice(e.message || '操作失败。');
         }
     };
 }
 function when(id, fn) {
-    $(id).addEventListener('click', task(fn));
+    $(id).addEventListener('click', safe(fn));
 }
-async function sync(proactive = false) {
-    const s = snapshot(true);
-    if (s.actor && !ctx().isGenerating() && !swapping) {
-        if (proactive) s.proactive = true;
-        return api('sync', {}, s);
-    }
+function element(tag, text, cls) {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
 }
-function changed() {
-    revision++;
-    lastActivity = Date.now();
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(
-        task(async () => {
-            await sync();
-            if ($('panel').open) await refresh();
-        }),
-        420,
-    );
+function button(text, fn) {
+    const el = element('button', text);
+    el.addEventListener('click', safe(fn));
+    return el;
 }
-function row(parent, title, body, button, fn) {
-    const card = document.createElement('div'),
-        label = document.createElement('div'),
-        text = document.createElement('div');
-    card.className = 'lr-card';
-    label.className = 'lr-meta';
-    label.textContent = title;
-    if (button) {
-        const b = document.createElement('button');
-        b.textContent = button;
-        b.onclick = task(fn);
-        label.append(b);
-    }
-    text.textContent = body;
-    card.append(label, text);
-    parent.append(card);
+function vector(config) {
+    return config.vectorBase
+        ? {
+              base: config.vectorBase,
+              model: config.vectorModel,
+              onFailure: () => {
+                  $('vector-state').textContent = '向量不可用，已改用关键词。';
+              },
+          }
+        : null;
 }
-async function refresh() {
-    const s = snapshot();
-    $('person').textContent = s.actor ? s.name : '先选择一个角色';
-    $('body').hidden = !s.actor;
-    if (!s.actor) return;
-    const { rows, config, tasks, counts } = await api('notes', { q: $('query').value });
-    if (snapshot().thread !== s.thread) return;
-    $('counts').textContent =
-        '本分支与角色记忆 ' +
-        counts.total +
-        ' 条  ·  ' +
-        (live.embedding ? '向量 ' + counts.vectors + ' 条' : '关键词检索');
-    $('records').replaceChildren();
-    $('tasks').replaceChildren();
-    for (const it of rows) {
-        const text =
-            it.label + (it.vector ? '  ·  已索引' : '') + ($('query').value ? '  ·  ' + it.score : '');
-        row($('records'), text, it.body, it.readonly ? '' : it.seq >= 0 ? '移出检索' : '删除', async () => {
-            if (
-                !confirm(
-                    it.seq >= 0 ? '从长期检索移除这一行，原始聊天记录仍保留。继续吗？' : '删除这条记忆吗？',
-                )
-            )
-                return;
-            await api('erase', { id: it.id });
-            await refresh();
-        });
-    }
-    if (!rows.length) $('records').textContent = '还没有匹配的记忆。';
-    for (const i of tasks)
-        row($('tasks'), new Date(i.due * 1000).toLocaleString('zh-CN'), i.subject, '取消', async () => {
-            await api('cancel', { id: i.id });
-            await refresh();
-        });
-    $('enabled').checked = !!config.enabled;
-    for (const key of ['minutes', 'quiet1', 'quiet2']) $(key).value = config[key];
-}
-async function check() {
-    let r;
+
+// Only this path modifies outgoing Tavern requests. Never pull from the private store here.
+async function daily(data, dryRun) {
+    if (dryRun === true || privateMode() || !data || ['quiet', 'impersonate'].includes(data.type)) return;
+    if (!Array.isArray(data.messages) && typeof data.prompt !== 'string') return;
     try {
-        r = await fetch('/localrp/live', { cache: 'no-store', signal: AbortSignal.timeout(6000) });
-    } catch {}
-    if (!r?.ok) {
-        if (mode === 'private' && !swapping) {
-            document.body.textContent = '本机连接已断开。重启酒馆后请刷新页面。';
-        }
-        return false;
+        const s = current();
+        if (!s || s.mode !== 'day') return;
+        const history = turns(ctx().chat);
+        const query = history.findLast((m) => m.role === 'user')?.content;
+        if (!query) return;
+        const config = await record(settings(s.id));
+        if (config.inject === false) return;
+        const result = await recall(query, await memories(s, history, 8), vector(config));
+        if (valid(s)) injectDaily(data, result);
+    } catch {
+        console.warn('LocalRP 日常记忆不可用，已跳过本次检索。');
     }
-    const state = await r.json();
-    if (!state.active || state.epoch !== epoch) {
-        if (!swapping) {
-            document.body.replaceChildren();
-            location.reload();
-        }
-        return false;
-    }
-    return true;
 }
-async function pulse(force = false) {
-    if (busy || nowTyping() || (!force && ($('panel').open || Date.now() - lastActivity < 12000))) {
-        if (force) notice('请先发出草稿或等待本轮生成完成。');
+
+const html = `
+<div id="lr-bar"><button id="lr-open">日常 · 记忆</button></div>
+<dialog id="lr-panel" aria-label="LocalRP">
+<header><div><strong id="lr-title">LocalRP</strong><small id="lr-sub"></small></div><button id="lr-close" aria-label="关闭并回到日常">×</button></header>
+<div class="lr-line lr-switch"><div><b id="lr-label"></b><p id="lr-route"></p></div><button class="lr-primary" id="lr-mode"></button></div>
+<div class="lr-tabs">
+<button id="lr-chat" hidden>对话</button><button id="lr-memory">记忆</button><button id="lr-alarm">主动消息</button><button id="lr-config">连接</button>
+</div>
+<div id="lr-notice" role="status"></div>
+<section id="lr-conversation" hidden>
+<div id="lr-log" aria-live="polite"></div>
+<div class="lr-line lr-compose"><textarea id="lr-input" placeholder="只发送给本机模型，Shift + Enter 换行" maxlength="16000" autocomplete="off" spellcheck="false"></textarea><button class="lr-primary" id="lr-send">发送</button></div>
+<div class="lr-meta"><span id="lr-status"></span><button id="lr-retry">重新生成</button><button id="lr-clear">清空本段对话</button></div>
+</section>
+<section id="lr-mem">
+<p id="lr-policy"></p>
+<textarea id="lr-note" placeholder="例如，周末计划=去海边看灯塔" maxlength="800" autocomplete="off"></textarea>
+<div class="lr-line"><label><input id="lr-scene" type="checkbox">仅本场景</label><button id="lr-save" class="lr-primary">记住</button></div>
+<details id="lr-sharebox" hidden><summary>单条同步到日常</summary>
+<p>只发送你重新写下并确认的内容。日常 API 以后可能收到这条记忆。</p>
+<textarea id="lr-shared" placeholder="另写一条可公开的记忆" maxlength="800" autocomplete="off"></textarea>
+<button id="lr-share">确认同步</button></details>
+<div class="lr-line"><input id="lr-query" placeholder="查找笔记和聊天原话" autocomplete="off"><button id="lr-search">查找</button></div>
+<div id="lr-records"></div><button id="lr-more" hidden>显示更多</button>
+</section>
+<section id="lr-time" hidden>
+<p>在当前聊天页可见且空闲时，用本机模型写一条消息。日常主动消息只在这个面板显示。私密模式上锁后暂停。</p>
+<div class="lr-line"><label><input type="checkbox" id="lr-enabled">空闲后联系</label><label><input type="number" min="1" max="1440" id="lr-minutes">分钟</label></div>
+<p>每天 23 点至次日 8 点免打扰。请先在「连接」里确认本机模型。启用后会把当前模式的角色、近期聊天和相关记忆发送给该模型。</p>
+<h4>一次性提醒</h4>
+<input type="datetime-local" id="lr-at">
+<div class="lr-line"><input id="lr-reason" maxlength="180" autocomplete="off" placeholder="例如，提醒我给花浇水"></div>
+<div class="lr-line"><button id="lr-try">现在试一次</button><button class="lr-primary" id="lr-schedule">保存设置</button></div>
+<div id="lr-wake-text" class="lr-card"></div>
+</section>
+<section id="lr-prefs" hidden>
+<label><input id="lr-inject" type="checkbox">为酒馆日常请求补充日常记忆</label>
+<p>日常沿用酒馆现有连接。私密对话和主动消息只访问你指定的本机接口，失败即停止。</p>
+<h4>本机模型 · OpenAI 兼容</h4>
+<p>接口地址（填到 /v1）</p><input id="lr-base" aria-label="本机接口地址" spellcheck="false">
+<div class="lr-line"><input id="lr-model" placeholder="模型 ID" spellcheck="false"><button id="lr-test">读取模型</button></div>
+<details id="lr-vector"><summary>可选 · 本机向量检索</summary><p>留空时仅用关键词。启用后会将查询和候选记忆发送给本机向量模型。</p>
+<input id="lr-vector-base" placeholder="http://127.0.0.1:8081/v1">
+<div class="lr-line"><input id="lr-vector-model" placeholder="向量模型 ID"></div></details>
+<p id="lr-vector-state"></p>
+<div class="lr-line"><button class="lr-primary" id="lr-apply">保存连接</button></div>
+<p>聊天和笔记保存在当前浏览器，未加密。请只连接可信的本机服务。</p>
+</section>
+</dialog>`;
+
+function select(name) {
+    tab = name;
+    for (const [id, area] of Object.entries({
+        chat: 'conversation',
+        memory: 'mem',
+        alarm: 'time',
+        config: 'prefs',
+    })) {
+        $(id).classList.toggle('on', id === name);
+        $(area).hidden = name !== id;
+    }
+    $('panel').scrollTop = 0;
+    notice('');
+}
+function wipe() {
+    epoch++;
+    renderId++;
+    pending?.abort();
+    pending = null;
+    for (const id of ['input', 'note', 'shared', 'query', 'reason', 'at']) $(id).value = '';
+    for (const id of ['log', 'records', 'wake-text', 'notice', 'status', 'sub']) $(id).replaceChildren();
+    $('sharebox').open = false;
+    $('more').onclick = null;
+    $('more').hidden = true;
+    $('vector-state').textContent = '';
+    $('scene').checked = false;
+    $('send').textContent = '发送';
+    $('input').disabled = false;
+    $('shell').dataset.mode = 'day';
+    $('chat').hidden = true;
+    $('sharebox').hidden = true;
+    lastActivity = Date.now();
+}
+function close() {
+    wipe();
+    $('panel').close();
+}
+async function open(isPrivate = false, target = isPrivate ? 'chat' : 'memory') {
+    wipe();
+    $('shell').dataset.mode = isPrivate ? 'private' : 'day';
+    const s = current();
+    if (!s && isPrivate) {
+        close();
         return;
     }
-    const s = snapshot(true),
-        ver = revision,
-        at = lastActivity;
-    if (!s.actor) return;
-    busy = true;
+    $('title').textContent = s?.name || 'LocalRP';
+    $('sub').textContent = s ? 'LocalRP  /  ' + s.thread : '请先打开单人聊天';
+    $('label').textContent = isPrivate ? '私密模式' : '日常模式';
+    $('route').textContent = isPrivate ? '仅本机模型 · 独立聊天记录' : '沿用酒馆连接 · 只读日常记忆';
+    $('mode').textContent = isPrivate ? '上锁，回日常' : '切到私密';
+    $('mode').disabled = !s;
+    $('chat').hidden = !isPrivate;
+    $('sharebox').hidden = !isPrivate;
+    $('policy').textContent = isPrivate
+        ? '本段对话只存在当前浏览器。可以读取日常长期笔记和明确设定。'
+        : '长期笔记在同一角色的聊天间共用。仅本场景的笔记只跟随当前聊天。';
+    if (!$('panel').open) $('panel').showModal();
+    select(s ? target : 'config');
+    const before = epoch;
+    const cfg = await record(settings(account()));
+    if (epoch !== before) return;
+    $('base').value = cfg.base || 'http://127.0.0.1:8080/v1';
+    $('model').value = cfg.model || 'local-model';
+    $('vector-base').value = cfg.vectorBase || '';
+    $('vector-model').value = cfg.vectorModel || '';
+    $('inject').checked = cfg.inject !== false;
+    if (!s) return;
+    const data = await record(branch(s));
+    if (!valid(s)) return;
+    $('enabled').checked = !!data.idle;
+    $('minutes').value = data.idle || 45;
+    $('at').value = data.at || '';
+    $('reason').value = data.reason || '';
+    $('wake-text').textContent = data.wake || '';
+    $('open').textContent = '日常 · 记忆';
+    if (isPrivate) {
+        showLog(data.log || []);
+        if (!cfg.base) {
+            select('config');
+            notice('首次使用请确认本机地址，读取模型并保存。');
+        } else $('input').focus();
+    } else await displayNotes();
+}
+async function displayNotes(limit = 30) {
+    const s = active(),
+        ticket = ++renderId;
+    const entries = s.mode === 'day' ? turns(ctx().chat) : (await record(branch(s))).log || [];
+    const all = await memories(s, entries, 0);
+    if (ticket !== renderId || !valid(s)) return;
+    const query = $('query').value.trim().toLowerCase();
+    const list = all.filter((n) => n.text.toLowerCase().includes(query));
+    $('records').replaceChildren();
+    if (!list.length) $('records').append(element('p', query ? '没有匹配的记录。' : '还没有记录。'));
+    for (const n of list.slice(0, limit)) {
+        const row = element('div', '', 'lr-card');
+        const title = element('div', n.kind, 'lr-meta');
+        if (n.id)
+            title.append(
+                button('删除', async () => {
+                    if (!valid(s) || !confirm('删除这条笔记？')) return;
+                    await record(n.kind === '场景' ? branch(s) : permanent(s), (d) => {
+                        d.notes = d.notes?.filter((item) => item.id !== n.id);
+                    });
+                    if (valid(s)) await displayNotes(limit);
+                }),
+            );
+        row.append(title, element('div', n.text));
+        $('records').append(row);
+    }
+    $('more').hidden = list.length <= limit;
+    $('more').onclick = safe(() => displayNotes(limit + 30));
+}
+async function saveNote(share) {
+    const s = active();
+    if (share && s.mode !== 'private') return;
+    const input = $(share ? 'shared' : 'note'),
+        text = input.value.trim();
+    if (!text) throw Error('请先写下要保存的文字。');
+    if (share && !confirm('仅同步以下文字到日常，之后它可能发给外部 API。\n\n' + text)) return;
+    const scoped = !share && $('scene').checked;
+    const key = scoped ? branch(s) : permanent(s, share ? 'day' : s.mode);
+    await record(key, (d) => {
+        d.notes ??= [];
+        const name = text.match(/^([^=＝\n]{1,40})[=＝]/)?.[1].trim();
+        if (name)
+            d.notes = d.notes.filter((n) => n.text.match(/^([^=＝\n]{1,40})[=＝]/)?.[1].trim() !== name);
+        d.notes.unshift({ id: uid(), kind: scoped ? '场景' : '长期', text });
+    });
+    if (!valid(s)) return;
+    input.value = '';
+    await displayNotes();
+    if (valid(s)) notice(share ? '已同步这一条到日常。' : '已记住。');
+}
+
+function showLog(log) {
+    const view = $('log');
+    view.replaceChildren();
+    if (!log.length) view.append(element('p', '独立对话已就绪。这里不会复制日常聊天原文。'));
+    for (const item of log) {
+        const row = element('div', '', 'lr-bubble lr-' + item.role);
+        const top = element('div', item.role === 'user' ? '你' : ctx().name2, 'lr-meta');
+        const id = item.id;
+        top.append(
+            button('删除', async () => {
+                const s = active();
+                if (pending || s.mode !== 'private' || !confirm('删除这条消息？')) return;
+                const result = await record(branch(s), (d) => {
+                    d.log = d.log.filter((m) => m.id !== id);
+                });
+                if (valid(s)) showLog(result.log);
+            }),
+        );
+        row.append(top, element('div', item.content));
+        view.append(row);
+    }
+    $('retry').disabled = !log.some((m) => m.role === 'user');
+    $('status').textContent = log.length + ' 条 · 仅当前浏览器';
+    view.scrollTop = view.scrollHeight;
+}
+function prompt(s, history, memory, reason) {
+    const c = ctx(),
+        card = c.getCharacterCardFields();
+    const system = [
+        '请扮演 ' + s.name + '，与 ' + c.name1 + ' 自然对话。',
+        card.system,
+        card.description,
+        card.personality,
+        card.scenario,
+        card.persona,
+        memory,
+    ]
+        .filter(Boolean)
+        .join('\n\n');
+    const messages = [
+        { role: 'system', content: system },
+        ...history.slice(-20).map(({ role, content }) => ({ role, content })),
+    ];
+    if (reason) messages.push({ role: 'user', content: '请以角色身份主动发来一条简短自然的消息。' + reason });
+    return messages;
+}
+async function generate({ retry = false, reason = '', automatic = false } = {}) {
+    const s = active();
+    const isPrivate = s.mode === 'private';
+    if (!isPrivate && !reason) return;
+    if (pending) return;
+    const input = $('input').value.trim();
+    if (!input && !reason && !retry) return;
+    const request = new AbortController();
+    pending = request;
+    notice('');
+    if (isPrivate) {
+        $('send').textContent = '停止';
+        $('input').disabled = true;
+    }
     try {
-        if (force) notice('正在用本机模型构思消息…');
-        await sync();
-        const response = await api('wake', { force }, s);
-        if (!response.ticket) {
-            if (force) notice('当前有任务进行中，请稍后再试。');
-            return;
+        const config = await record(settings(s.id));
+        if (!valid(s)) return;
+        if (!config.base) throw Error('请先在「连接」保存本机接口和模型名。');
+        let data = await record(branch(s));
+        if (!valid(s)) return;
+        if (isPrivate && !reason) {
+            data = await record(branch(s), (d) => {
+                d.log ??= [];
+                if (retry) {
+                    const last = d.log.findLastIndex((m) => m.role === 'user');
+                    if (last < 0) throw Error('还没有可重试的消息。');
+                    d.log = d.log.slice(0, last + 1);
+                } else d.log.push({ role: 'user', content: input, id: uid() });
+            });
+            if (!valid(s)) return;
+            if (!retry) $('input').value = '';
+            showLog(data.log);
+            $('status').textContent = '等待本机模型…';
         }
-        if (
-            !(await check()) ||
-            nowTyping() ||
-            ver !== revision ||
-            at !== lastActivity ||
-            snapshot().thread !== s.thread ||
-            snapshot().actor !== s.actor
-        )
-            return;
-        const c = ctx();
-        const entry = {
-            name: c.name2,
-            is_user: false,
-            is_system: false,
-            send_date: new Date().toISOString(),
-            mes: response.text,
-            extra: { localrp_wake: true },
-        };
-        c.chat.push(entry);
-        c.addOneMessage(entry);
-        await c.saveChat();
-        await api('ack', { ticket: response.ticket }, s);
-        await sync(true);
-        lastActivity = Date.now();
-        if (force) {
-            notice('已发到当前对话。');
-            $('panel').close();
+        const history = isPrivate ? data.log || [] : turns(ctx().chat);
+        const last = data.log?.at(-1)?.id;
+        const query = reason || history.at(-1)?.content || '';
+        const rows = await memories(s, history, 20);
+        const memory = await recall(query, rows, vector(config), request.signal);
+        if (!valid(s) || request.signal.aborted || (automatic && !canWake())) return;
+        const messages = prompt(s, history, memory, reason);
+        const result = await localRequest(
+            config.base,
+            '/chat/completions',
+            { model: config.model, messages, stream: false, max_tokens: reason ? 160 : 768 },
+            request.signal,
+        );
+        if (!valid(s) || request.signal.aborted || (automatic && !canWake())) return;
+        const content = result.choices?.[0]?.message?.content?.trim();
+        if (!content) throw Error('本机模型没有返回文字。请检查模型和接口格式。');
+        const answer = await record(branch(s), (d) => {
+            if (isPrivate) {
+                if (d.log?.at(-1)?.id !== last) throw Error('聊天已有更新，请重新打开私密窗口。');
+                (d.log ??= []).push({ id: uid(), role: 'assistant', content });
+            } else d.wake = content;
+            if (reason) {
+                d.waiting = true;
+                if (automatic && d.at && Date.parse(d.at) <= Date.now()) {
+                    delete d.at;
+                    delete d.reason;
+                }
+            } else d.waiting = false;
+        });
+        if (!valid(s)) return;
+        if (isPrivate) {
+            showLog(answer.log);
+            select('chat');
+        } else {
+            $('wake-text').textContent = content;
+            if (!$('panel').open || tab !== 'alarm') $('open').textContent = '日常 · 有新消息';
+        }
+        if (reason && !answer.at) {
+            $('at').value = '';
+            $('reason').value = '';
         }
     } finally {
-        busy = false;
+        if (request === pending) {
+            pending = null;
+            lastActivity = Date.now();
+            $('input').disabled = false;
+            $('send').textContent = '发送';
+            if (isPrivate && tab === 'chat') {
+                if ($('status').textContent.includes('等待')) $('status').textContent = '已保留消息，可重试';
+                $('input').focus();
+            }
+        }
     }
 }
-async function go() {
-    if (busy || ctx().isGenerating()) {
-        notice('请先停止或等待当前回复完成。');
-        return;
+async function saveConfig() {
+    const base = localBase($('base').value),
+        model = $('model').value.trim(),
+        inject = $('inject').checked;
+    const vectorBase = $('vector-base').value.trim() ? localBase($('vector-base').value) : '';
+    const vectorModel = $('vector-model').value.trim();
+    if (!model || (vectorBase && !vectorModel)) throw Error('请填写启用接口的模型 ID。');
+    const before = epoch;
+    await record(settings(account()), (cfg) =>
+        Object.assign(cfg, { base, model, vectorBase, vectorModel, inject }),
+    );
+    if (before !== epoch) return;
+    if (privateMode()) {
+        select('chat');
+        $('input').focus();
     }
-    if (
-        document.getElementById('send_textarea')?.value.trim() &&
-        !confirm('输入框还有草稿。放弃草稿并切换吗？')
-    )
-        return;
-    if (mode === 'day' && !confirm('解锁本机私密模式？日常对话会留在原窗口对应的资料库。')) return;
-    await sync();
-    if (snapshot().actor) await ctx().saveChat();
-    swapping = true;
-    try {
-        const result = await api('switch');
-        document.body.replaceChildren();
-        location.replace(result.url);
-    } catch (e) {
-        swapping = false;
-        throw e;
-    }
+    notice('已保存连接。');
 }
-export async function init() {
-    if ($('bar') || location.hostname !== '127.0.0.1') return;
-    // An ordinary ST instance has no mode gate. Never attach its chat to this service.
-    const gate = await fetch('/localrp/live', { cache: 'no-store' })
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
-    if (!gate?.localrp || !gate.active) return;
-    live = await api('status');
-    mode = live.mode;
-    epoch = live.epoch;
-    const priv = mode === 'private';
-    const shell = document.createElement('div');
+async function schedule() {
+    const s = active();
+    const idle = $('enabled').checked ? Number($('minutes').value) : 0;
+    const at = $('at').value,
+        reason = $('reason').value.trim();
+    if ($('enabled').checked && (!Number.isInteger(idle) || idle < 1 || idle > 1440))
+        throw Error('空闲时长请填 1 到 1440 分钟。');
+    if ((at || reason) && (!at || !reason || !(Date.parse(at) > Date.now())))
+        throw Error('请填写未来的提醒时间和内容，或同时留空。');
+    if ((at || idle) && !(await record(settings(s.id))).base) throw Error('请先在「连接」保存本机接口。');
+    if (!valid(s)) return;
+    await record(branch(s), (d) => Object.assign(d, { idle, at, reason, waiting: false }));
+    if (valid(s)) notice('主动消息设置已保存。');
+}
+function canWake() {
+    const h = new Date().getHours();
+    return (
+        document.visibilityState === 'visible' &&
+        document.hasFocus() &&
+        h >= 8 &&
+        h < 23 &&
+        !ctx().isGenerating?.() &&
+        !document.getElementById('send_textarea')?.value?.trim() &&
+        !$('input').value.trim() &&
+        (!$('panel').open || tab === 'chat') &&
+        Date.now() - lastActivity > 10000
+    );
+}
+let nextTry = 0;
+async function pulse() {
+    if (pending || !canWake() || Date.now() < nextTry) return;
+    const s = current();
+    if (!s) return;
+    const d = await record(branch(s));
+    if (!valid(s) || pending || !canWake()) return;
+    const age = Date.now() - Date.parse(d.at);
+    const due = age >= 0 && age < 3600000;
+    if (!due && (!d.idle || d.waiting || Date.now() - lastActivity < d.idle * 60000)) return;
+    nextTry = Date.now() + 60000;
+    await generate({ reason: due ? '提醒我' + d.reason : '结合最近的话题问候我。', automatic: true });
+}
+
+export function init() {
+    if ($('shell')) return;
+    const shell = element('div', '');
     shell.id = 'lr-shell';
-    shell.dataset.mode = mode;
-    shell.innerHTML = [
-        '<div id="lr-bar"><button id="lr-open" title="记忆、提醒和切换模式"></button></div>',
-        '<dialog id="lr-panel"><header><strong id="lr-title"></strong><button id="lr-close" aria-label="关闭">×</button></header>',
-        '<div class="lr-line"><span id="lr-person"></span><button id="lr-mode" class="lr-primary"></button></div>',
-        '<div id="lr-notice" role="status"></div><div id="lr-body">',
-        '<div class="lr-tabs"><button id="lr-memory" class="on">记忆</button><button id="lr-alarm">主动消息</button></div>',
-        '<section id="lr-mem"><p id="lr-counts"></p>',
-        '<textarea id="lr-note" maxlength="500" placeholder="例如　左肩特征=有一颗小痣。同名设定可覆盖。"></textarea>',
-        '<div class="lr-line"><label><input type="checkbox" id="lr-scene"> 仅本场景</label><button id="lr-reset">结束场景</button><button class="lr-primary" id="lr-save">记住</button></div>',
-        '<div id="lr-shareBox"><p>私密内容默认留在这里。仅下方另写的一句话可同步到日常。</p>',
-        '<div class="lr-line"><input id="lr-shared" maxlength="500" placeholder="写一句允许日常使用的事实"><button id="lr-share">单条同步</button></div></div>',
-        '<div class="lr-line"><input type="search" id="lr-query" placeholder="找设定、地点或某句原话"><button id="lr-search">检索</button></div>',
-        '<p>自动记录双方原话。发送「记住：称呼=小鹿」可固定设定。原话按聊天分开，手动长期记忆按角色共用。</p><div id="lr-records"></div></section>',
-        '<section id="lr-time" hidden><label><input type="checkbox" id="lr-enabled"> 允许角色主动找我</label>',
-        '<div class="lr-line">空闲 <input type="number" id="lr-minutes" min="1" max="1440"> 分钟后尝试联系</div>',
-        '<div class="lr-line">免打扰 <input type="number" id="lr-quiet1" min="0" max="23"> 至 <input type="number" id="lr-quiet2" min="0" max="23"> 时</div>',
-        '<p>按电脑当地时间。起止相同可关闭免打扰。一次未回复，角色就会等你。所有主动消息只在本机生成。</p>',
-        '<div class="lr-line"><button id="lr-try">现在试一次</button><button id="lr-set" class="lr-primary">保存设置</button></div>',
-        '<h4>现实提醒</h4><p>需在此单独登记。提醒遵守免打扰，过时一小时作废。只有当前已解锁的聊天页面可见时才会投递。</p>',
-        '<input type="datetime-local" id="lr-due"><div class="lr-line"><input id="lr-subject" maxlength="180" placeholder="到时提醒我…"><button id="lr-plan">登记</button></div><div id="lr-tasks"></div></section>',
-        '</div></dialog>',
-    ].join('');
+    shell.className = 'lr-native';
+    shell.dataset.mode = 'day';
+    shell.innerHTML = html;
     document.body.append(shell);
-    $('title').textContent = (priv ? '私密 ERP' : '日常 RP') + '  /  ' + live.target;
-    $('open').textContent = (priv ? '◆ 私密' : '● 日常') + ' · ' + live.target + '  记忆';
-    $('mode').textContent = priv ? '上锁，回日常' : '进入私密模式';
-    $('shareBox').hidden = !priv;
-    $('due').value = new Date(Date.now() + 30 * 60000 - new Date().getTimezoneOffset() * 60000)
-        .toISOString()
-        .slice(0, 16);
-    when('open', async () => {
-        $('panel').showModal();
-        notice('');
-        await sync();
-        await refresh();
+    when('open', () => open(false, $('open').textContent.includes('新消息') ? 'alarm' : 'memory'));
+    when('close', close);
+    $('panel').addEventListener('cancel', (e) => {
+        e.preventDefault();
+        close();
     });
-    when('close', () => $('panel').close());
-    when('mode', go);
-    when('save', async () => {
-        await api('save', { body: $('note').value, scene: $('scene').checked });
-        $('note').value = '';
-        notice('已保存到本机。');
-        await refresh();
+    $('panel').addEventListener('close', () => {
+        if (!$('panel').open && privateMode()) wipe();
     });
-    when('reset', async () => {
-        if (confirm('清空当前聊天中标为“仅本场景”的记忆吗？')) {
-            await api('reset');
-            await refresh();
+    for (const event of ['keydown', 'keyup', 'keypress', 'input', 'paste', 'change']) {
+        $('panel').addEventListener(event, (e) => {
+            e.stopPropagation();
+            lastActivity = Date.now();
+        });
+    }
+    when('mode', () => {
+        if (privateMode()) return close();
+        if (ctx().isGenerating?.()) throw Error('请等日常回复完成再切换。');
+        return open(true);
+    });
+    for (const name of ['memory', 'alarm', 'config', 'chat'])
+        when(name, async () => {
+            select(name);
+            if (name === 'memory') await displayNotes();
+            if (name === 'chat') {
+                $('log').scrollTop = $('log').scrollHeight;
+                $('input').focus();
+            }
+        });
+    when('test', async () => {
+        const before = epoch,
+            base = $('base').value;
+        const models = await localRequest(base, '/models', null, null, 8000);
+        if (before !== epoch || $('base').value !== base) return;
+        if (!models.data?.[0]?.id) throw Error('找不到模型，请手动填写模型 ID。');
+        $('model').value = models.data[0].id;
+        notice('已读取首个模型。请确认后保存。');
+    });
+    when('apply', saveConfig);
+    when('save', () => saveNote(false));
+    when('share', () => saveNote(true));
+    when('search', () => displayNotes());
+    $('query').addEventListener(
+        'input',
+        safe(() => displayNotes()),
+    );
+    when('send', () => (pending ? pending.abort() : generate()));
+    $('input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !pending) {
+            e.preventDefault();
+            $('send').click();
         }
     });
-    when('share', async () => {
-        const body = $('shared').value.trim();
-        if (body && confirm('确认将下面这句话提供给日常模式及以后配置的日常 API 吗？\n\n' + body)) {
-            await api('share', { body, confirm: true });
-            $('shared').value = '';
-            notice('只同步了你刚才确认的那句话。');
-            await refresh();
-        }
-    });
-    when('search', refresh);
-    $('query').onsearch = task(refresh);
-    when('set', async () => {
-        await api('config', {
-            enabled: $('enabled').checked,
-            minutes: $('minutes').value,
-            quiet1: $('quiet1').value,
-            quiet2: $('quiet2').value,
+    when('retry', () => generate({ retry: true }));
+    when('clear', async () => {
+        const s = active();
+        if (pending || s.mode !== 'private' || !confirm('清空当前私密对话？手动笔记会保留。')) return;
+        await record(branch(s), (d) => {
+            d.log = [];
+            d.waiting = false;
         });
-        notice('已保存当前分支的主动消息设置。');
-        await refresh();
+        if (valid(s)) showLog([]);
     });
-    when('plan', async () => {
-        await api('plan', { due: Date.parse($('due').value) / 1000, subject: $('subject').value });
-        $('subject').value = '';
-        notice('已登记。');
-        await refresh();
-    });
-    when('try', () => pulse(true));
-    for (const id of ['memory', 'alarm'])
-        when(id, () => {
-            $('mem').hidden = id !== 'memory';
-            $('time').hidden = id !== 'alarm';
-            notice('');
-            for (const k of ['memory', 'alarm']) $(k).classList.toggle('on', k === id);
-        });
+    when('schedule', schedule);
+    when('try', () => generate({ reason: '结合最近的话题问候我。' }));
     const { eventTypes: t, eventSource: bus } = ctx();
-    bus.on(t.CHAT_COMPLETION_SETTINGS_READY, (data) => {
-        data.localrp = snapshot(true);
+    bus.on(t.CHAT_COMPLETION_SETTINGS_READY, daily);
+    // For Chat Completions, SillyTavern first emits an intermediate prompt, then the final messages.
+    bus.on(t.GENERATE_AFTER_DATA, (data, dryRun) => {
+        if (ctx().mainApi !== 'openai') return daily(data, dryRun);
     });
-    for (const name of [
-        'CHAT_CHANGED',
-        'MESSAGE_SWIPED',
-        'MESSAGE_EDITED',
-        'MESSAGE_DELETED',
-        'MESSAGE_SENT',
-        'CHARACTER_MESSAGE_RENDERED',
-        'GENERATION_ENDED',
-        'MESSAGE_UPDATED',
-    ])
-        if (t[name]) bus.on(t[name], changed);
+    bus.on(t.CHAT_CHANGED, () => {
+        close();
+        $('open').textContent = '日常 · 记忆';
+    });
+    bus.on(
+        t.MESSAGE_SENT,
+        safe(async () => {
+            lastActivity = Date.now();
+            const s = current();
+            if (s?.mode === 'day')
+                await record(branch(s), (d) => {
+                    d.waiting = false;
+                });
+        }),
+    );
     document.addEventListener('input', () => {
         lastActivity = Date.now();
     });
-    document.addEventListener('visibilitychange', task(check));
-    window.addEventListener('pageshow', (event) => {
-        if (event.persisted) location.reload();
-    });
-    setInterval(
-        task(async () => {
-            if (!swapping) await check();
-        }),
-        4000,
-    );
-    setInterval(
-        task(() => pulse()),
-        15000,
-    );
-    changed();
+    window.addEventListener('pagehide', close);
+    setInterval(safe(pulse), 15000);
 }

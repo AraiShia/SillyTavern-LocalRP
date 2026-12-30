@@ -117,7 +117,8 @@ def provision(st, base):
         ext = user / "extensions" / "SillyTavern-LocalRP"
         ext.mkdir(exist_ok=True, parents=True)
         for file in ("index.js", "manifest.json", "style.css"):
-            shutil.copyfile(ROOT / file, ext / file)
+            source = ROOT / "localrp" / "launcher.js" if file == "index.js" else ROOT / file
+            shutil.copyfile(source, ext / file)
         if (user / "settings.json").exists():
             continue
         s = json.loads((st / "default/content/settings.json").read_text("utf-8-sig"))
